@@ -5,7 +5,7 @@ Small ROM tweaks kept out of upstream repos. Each ROM has its own branch:
 | Branch | Tweaks |
 |--------|--------|
 | `crDroid-16.0` | Fast-skip boot animation |
-| `lineageOS-24.0` | no-IME-strip gestural overlay, burn-in protection, Cloudflare connectivity probes, userdebug-behaving recovery, UI thread on the prime core |
+| `lineageOS-24.0` | no-IME-strip gestural overlay, burn-in protection, Cloudflare connectivity probes, userdebug-behaving recovery, UI thread on the prime core, no panel blank on fingerprint unlock |
 
 ### Cloudflare connectivity probes (`overlay/NetworkStackCaptivePortalOverlay`)
 
@@ -49,6 +49,28 @@ always puts that app's UI thread first (onto the X4), instead of picking by
 average demand. Cleared when the session pauses or closes. Needs a WALT kernel
 with `sched_heavy_nr` set by the device's powerhint.
 
+### No panel blank on fingerprint unlock (`patches/frameworks/base/0003`)
+
+With AOD off, an optical-fingerprint press lights the panel through the doze pulse
+(`DOZE_REQUEST_PULSE` → `STATE_ON`). The pulse ending resolves to a doze screen state of OFF,
+and the scan's wake-up (`WAKE_REASON_BIOMETRIC`) arrives a few ms later, so the framework runs
+a full display OFF before the ON the wake-up asks for, and the panel driver powers the panel
+down and back up in between (`DSI_CMD_SET_OFF`, then a second `DSI_CMD_SET_ON`). Measured on
+onyx 2026-12-04: pulse end 22 ms after `Authenticated!`, wake-up 29 ms after it; when the OFF
+is applied — 309 ms of OFF + 198 ms of ON, `Screen on took 515 ms`; in a cycle where the OFF
+lost the race to the wake-up — no display power change at all, keyguard gone 48 ms after
+`Authenticated!`.
+
+`DozeScreenState` postpones the pulse-end display state by `PULSE_END_DOZE_STATE_DELAY`
+(400 ms) and cancels it as soon as the device starts waking up
+(`WakefulnessLifecycle.Observer#onStartedWakingUp`), so a successful unlock keeps the panel
+Measured after the change on onyx 2026-12-04 (16 unlock cycles, AOD off): in the window
+`Authenticated!` → +1 s, no `Dream requested to start dozing … screenState=OFF`, no
+`UpdateDoze mDozeScreenState=1`, no `Screen on took`; wake-up 12-34 ms after `Authenticated!`,
+dream stopped 34-51 ms after it, panel already lit and drawn 354-289 ms *before* it. The panel is
+no longer powered down and back up inside the unlock. A pulse that ends without a wake-up (pick-up,
+bedside) pays 400 ms of lit panel and then turns off as before — not measured.
+
 ### Patches
 
 `patches/<project path>/*.patch` are applied by `vendorsetup.sh` whenever
@@ -69,5 +91,6 @@ Apache-2.0 (`LICENSE`).
 - `patches/frameworks/base/0001-SystemUI-Implement-burn-in-protection-...patch`:
   derives from Paranoid Android / FlamingoOS code (Apache-2.0, headers preserved in
   the patch content), inherited through crDroid.
-- `patches/frameworks/base/0002-NavigationBarModeGesturalOverlay-...patch`, the
+- `patches/frameworks/base/0002-NavigationBarModeGesturalOverlay-...patch`,
+  `patches/frameworks/base/0003-SystemUI-keep-the-panel-lit-...patch`, the
   vendorsetup hook and the mk wiring: original work under Apache-2.0.

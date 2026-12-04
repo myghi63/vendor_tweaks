@@ -1,0 +1,172 @@
+From c1d240cf63623011ddf50682729fa6ad44205f19 Mon Sep 17 00:00:00 2001
+From: Myghi63 <myghi63@disroot.org>
+Date: Fri, 4 Dec 2026 00:50:50 -0300
+Subject: [PATCH] SystemUI: do not blank the panel when a fingerprint pulse
+ ends
+
+With AOD off, an optical-fingerprint press lights the panel through the doze
+pulse (DOZE_REQUEST_PULSE => STATE_ON), and the pulse ending resolves to a doze
+screen state of OFF. The scan's wake-up (WAKE_REASON_BIOMETRIC) arrives a few ms
+later, so the framework runs a full display OFF before the ON the wake-up asks
+for, and the panel driver powers the panel down and back up in between. Measured
+on onyx 2026-12-04: pulse end 22 ms after "Authenticated!", wake-up 29 ms after
+it; when the OFF is applied - 309 ms of OFF + 198 ms of ON, "Screen on took 515
+ms"; in a cycle where the OFF lost the race to the wake-up - no display power
+change at all, keyguard gone 48 ms after "Authenticated!".
+
+Postpone the pulse-end display state by PULSE_END_DOZE_STATE_DELAY and cancel it
+as soon as the device starts waking up (WakefulnessLifecycle.Observer
+#onStartedWakingUp), so a successful unlock keeps the panel lit and no OFF is
+applied in front of the wake-up. A pulse that ends without a wake-up pays the
+delay and turns off as before. destroy() drops the observer, the pending
+callback and the wake lock.
+
+Measured after the change on onyx 2026-12-04 (16 unlock cycles, AOD off): in the
+window Authenticated! -> +1 s there is no doze OFF request
+("Dream requested to start dozing ... screenState=OFF"), no
+"UpdateDoze mDozeScreenState=1" and no "Screen on took" line; the wake-up starts
+12-34 ms after "Authenticated!", the dream stops 34-51 ms after it, and the
+panel is lit and drawn 354-289 ms before it.
+
+Change-Id: I58d06fcad299bd7e67c2b50b4b98da95a059ac20
+---
+ .../systemui/doze/DozeScreenState.java        | 56 ++++++++++++++++++-
+ 1 file changed, 53 insertions(+), 3 deletions(-)
+
+diff --git a/packages/SystemUI/src/com/android/systemui/doze/DozeScreenState.java b/packages/SystemUI/src/com/android/systemui/doze/DozeScreenState.java
+index 6ee0dec04c2c..76c76e22ae31 100644
+--- a/packages/SystemUI/src/com/android/systemui/doze/DozeScreenState.java
++++ b/packages/SystemUI/src/com/android/systemui/doze/DozeScreenState.java
+@@ -36,6 +36,7 @@ import com.android.systemui.biometrics.UdfpsController;
+ import com.android.systemui.dagger.qualifiers.Main;
+ import com.android.systemui.doze.dagger.DozeScope;
+ import com.android.systemui.doze.dagger.WrappedService;
++import com.android.systemui.keyguard.WakefulnessLifecycle;
+ import com.android.systemui.keyguard.domain.interactor.DozeInteractor;
+ import com.android.systemui.scene.shared.flag.SceneContainerFlag;
+ import com.android.systemui.statusbar.phone.DozeParameters;
+@@ -73,6 +74,16 @@ public class DozeScreenState implements DozeMachine.Part {
+      */
+     public static final int UDFPS_DISPLAY_STATE_DELAY = 1200;
+ 
++    /**
++     * How long a pulse that ends in doze waits before its display state is applied. The
++     * optical-fingerprint press is a pulse: the scan answers it with a wake-up a few ms after
++     * the pulse ends (measured on onyx 2026-12-04: pulse end 22 ms after "Authenticated!",
++     * wake-up 29 ms after it), and that wake-up cancels the pending state
++     * (see mWakefulnessObserver). Applying the OFF in front of it blanks the panel inside
++     * the unlock: measured 309 ms of OFF + 198 ms of ON, "Screen on took 515 ms".
++     */
++    public static final int PULSE_END_DOZE_STATE_DELAY = 400;
++
+     private final DozeMachine.Service mDozeService;
+     private final Handler mHandler;
+     private final Runnable mApplyPendingScreenState = this::applyPendingScreenState;
+@@ -85,10 +96,21 @@ public class DozeScreenState implements DozeMachine.Part {
+     private final DozeScreenBrightness mDozeScreenBrightness;
+     private final SelectedUserInteractor mSelectedUserInteractor;
+     private final DozeInteractor mDozeInteractor;
++    private final WakefulnessLifecycle mWakefulnessLifecycle;
+ 
+     private int mPendingScreenState = Display.STATE_UNKNOWN;
+     private SettableWakeLock mWakeLock;
+ 
++    private final WakefulnessLifecycle.Observer mWakefulnessObserver =
++            new WakefulnessLifecycle.Observer() {
++                @Override
++                public void onStartedWakingUp() {
++                    // The wake-up is what turns the screen on: a doze screen state that is still
++                    // pending would blank the panel in front of it.
++                    cancelPendingScreenState();
++                }
++            };
++
+     @Inject
+     public DozeScreenState(
+             @WrappedService DozeMachine.Service service,
+@@ -101,7 +123,8 @@ public class DozeScreenState implements DozeMachine.Part {
+             DozeLog dozeLog,
+             DozeScreenBrightness dozeScreenBrightness,
+             DozeInteractor dozeInteractor,
+-            SelectedUserInteractor selectedUserInteractor) {
++            SelectedUserInteractor selectedUserInteractor,
++            WakefulnessLifecycle wakefulnessLifecycle) {
+         mDozeService = service;
+         mHandler = handler;
+         mParameters = parameters;
+@@ -113,6 +136,8 @@ public class DozeScreenState implements DozeMachine.Part {
+         mDozeScreenBrightness = dozeScreenBrightness;
+         mSelectedUserInteractor = selectedUserInteractor;
+         mDozeInteractor = dozeInteractor;
++        mWakefulnessLifecycle = wakefulnessLifecycle;
++        mWakefulnessLifecycle.addObserver(mWakefulnessObserver);
+ 
+         updateUdfpsController();
+         if (mUdfpsController == null) {
+@@ -131,6 +156,9 @@ public class DozeScreenState implements DozeMachine.Part {
+     @Override
+     public void destroy() {
+         mAuthController.removeCallback(mAuthControllerCallback);
++        mWakefulnessLifecycle.removeObserver(mWakefulnessObserver);
++        mHandler.removeCallbacks(mApplyPendingScreenState);
++        mWakeLock.setAcquired(false);
+     }
+ 
+     @Override
+@@ -160,7 +188,18 @@ public class DozeScreenState implements DozeMachine.Part {
+         final boolean turningOff = (oldState.isAlwaysOn() && newState == DOZE)
+                 || (oldState == DOZE_AOD_PAUSING && newState == DOZE_AOD_PAUSED);
+         final boolean justInitialized = oldState == DozeMachine.State.INITIALIZED;
+-        if (messagePending || justInitialized || pulseEnding || turningOn) {
++        // A pulse that ends in doze is where the optical-fingerprint press leaves the panel, and
++        // the scan's wake-up (WAKE_REASON_BIOMETRIC) follows it by a few ms. Applying this
++        // part's OFF here blanks the panel inside the unlock: the framework runs a full display
++        // OFF before the ON the wake-up asks for, and the panel driver powers the panel down and
++        // back up for both. Measured on onyx with the OFF applied: 309 ms of OFF + 198 ms of ON,
++        // "Screen on took 515 ms"; in a cycle where the OFF lost the race to the wake-up: no
++        // display power change at all, keyguard gone 48 ms after "Authenticated!".
++        // Postpone the state; the wake-up cancels it. A pulse that ends without a wake-up pays
++        // PULSE_END_DOZE_STATE_DELAY of lit panel and turns off as before.
++        final boolean pulseEndingInDoze = oldState == DOZE_PULSE_DONE
++                && screenState == Display.STATE_OFF;
++        if (messagePending || justInitialized || pulseEnding || turningOn || pulseEndingInDoze) {
+             // During initialization, we hide the navigation bar. That is however only applied after
+             // a traversal; setting the screen state here is immediate however, so it can happen
+             // that the screen turns on again before the navigation bar is hidden. To work around
+@@ -195,6 +234,8 @@ public class DozeScreenState implements DozeMachine.Part {
+                     }
+ 
+                     mHandler.postDelayed(mApplyPendingScreenState, ENTER_DOZE_DELAY);
++                } else if (pulseEndingInDoze) {
++                    mHandler.postDelayed(mApplyPendingScreenState, PULSE_END_DOZE_STATE_DELAY);
+                 } else if (shouldDelayTransitionForUDFPS) {
+                     mDozeLog.traceDisplayStateDelayedByUdfps(mPendingScreenState);
+                     mHandler.postDelayed(mApplyPendingScreenState, UDFPS_DISPLAY_STATE_DELAY);
+@@ -205,7 +246,8 @@ public class DozeScreenState implements DozeMachine.Part {
+                 Log.d(TAG, "Pending display state change to " + screenState);
+             }
+ 
+-            if (shouldDelayTransitionEnteringDoze || shouldDelayTransitionForUDFPS) {
++            if (shouldDelayTransitionEnteringDoze || shouldDelayTransitionForUDFPS
++                    || pulseEndingInDoze) {
+                 mWakeLock.setAcquired(true);
+             }
+         } else if (turningOff) {
+@@ -230,6 +272,14 @@ public class DozeScreenState implements DozeMachine.Part {
+         mPendingScreenState = Display.STATE_UNKNOWN;
+     }
+ 
++    private void cancelPendingScreenState() {
++        if (mHandler.hasCallbacks(mApplyPendingScreenState)) {
++            mHandler.removeCallbacks(mApplyPendingScreenState);
++            mPendingScreenState = Display.STATE_UNKNOWN;
++            mWakeLock.setAcquired(false);
++        }
++    }
++
+     private void applyScreenState(int screenState) {
+         if (screenState != Display.STATE_UNKNOWN) {
+             if (DEBUG) Log.d(TAG, "setDozeScreenState(" + screenState + ")");
+-- 
+2.56.1
+
