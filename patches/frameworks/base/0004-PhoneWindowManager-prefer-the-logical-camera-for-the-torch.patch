@@ -1,0 +1,76 @@
+From f62d146b88c488185d237c87e7b4ab6efe151dcb Mon Sep 17 00:00:00 2001
+From: Myghi63 <myghi63@disroot.org>
+Date: Sat, 5 Dec 2026 16:04:59 -0300
+Subject: [PATCH] PhoneWindowManager: prefer the logical camera for the
+ power-button torch
+
+The power-button torch (long-press power with the display off) drives the
+flash through getRearFlashCameraId(), which returns the first back-facing
+camera reporting FLASH_INFO_AVAILABLE. On onyx that is the physical ultra-wide
+(camera 2, 1.6 mm lens, 4.57 mm sensor): it reports a flash but has no LED of
+its own, the shared flash unit being on the main camera module. setTorchMode on
+the ultra-wide is accepted - the camera service reports the torch AVAILABLE_ON
+and logs "Torch for camera id 2 turned on" - but the HAL flash ioctl fails
+(CSLHwCancelRequest on the TorchPipeline, CSLHwFlash ioctl EINVAL on the flash
+subdev) and no LED fires. Measured on onyx 2026-12-05: the button torch gave
+only the haptic, while the QS tile, whose FlashlightControllerImpl prefers the
+logical camera, drives camera 3 and lights the flash.
+
+Mirror that selection: prefer a back-facing flash camera that has physical
+camera ids - the logical camera the HAL routes the torch through when several
+cameras share one flash unit - and fall back to the first back-facing flash
+camera. On onyx this selects camera 3, the main logical camera, which lights
+the flash. TorchModeCallback filters on mRearFlashCameraId, so it now tracks
+the same camera the QS tile drives and the button and the tile stay in sync.
+
+Change-Id: I775f3c8b48e9a39a1f8f01faeb0e271f642c4f1c
+---
+ .../server/policy/PhoneWindowManager.java     | 24 +++++++++++++++++--
+ 1 file changed, 22 insertions(+), 2 deletions(-)
+
+diff --git a/services/core/java/com/android/server/policy/PhoneWindowManager.java b/services/core/java/com/android/server/policy/PhoneWindowManager.java
+index f9c43d19875f..fc8e5543a148 100644
+--- a/services/core/java/com/android/server/policy/PhoneWindowManager.java
++++ b/services/core/java/com/android/server/policy/PhoneWindowManager.java
+@@ -7543,16 +7543,36 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+ 
+     private String getRearFlashCameraId() throws CameraAccessException {
+         if (mRearFlashCameraId != null) return mRearFlashCameraId;
+-        for (final String id : mCameraManager.getCameraIdList()) {
++        final String[] ids = mCameraManager.getCameraIdList();
++        // Prefer the logical camera. Where several back cameras share a single flash
++        // unit the HAL routes the torch through the logical camera (the one that has
++        // physical camera ids), not through a plain physical camera; picking the
++        // physical one reports the torch on while the flash never fires.
++        for (final String id : ids) {
+             CameraCharacteristics c = mCameraManager.getCameraCharacteristics(id);
+             Boolean flashAvailable = c.get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
+             Integer lensFacing = c.get(CameraCharacteristics.LENS_FACING);
++            Set<String> physicalIds = c.getPhysicalCameraIds();
+             if (flashAvailable != null && flashAvailable
+-                    && lensFacing != null && lensFacing == CameraCharacteristics.LENS_FACING_BACK) {
++                    && lensFacing != null && lensFacing == CameraCharacteristics.LENS_FACING_BACK
++                    && physicalIds != null && !physicalIds.isEmpty()) {
+                 mRearFlashCameraId = id;
+                 break;
+             }
+         }
++        // Fall back to the first back-facing flash camera.
++        if (mRearFlashCameraId == null) {
++            for (final String id : ids) {
++                CameraCharacteristics c = mCameraManager.getCameraCharacteristics(id);
++                Boolean flashAvailable = c.get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
++                Integer lensFacing = c.get(CameraCharacteristics.LENS_FACING);
++                if (flashAvailable != null && flashAvailable
++                        && lensFacing != null && lensFacing == CameraCharacteristics.LENS_FACING_BACK) {
++                    mRearFlashCameraId = id;
++                    break;
++                }
++            }
++        }
+         return mRearFlashCameraId;
+     }
+ 
+-- 
+2.56.1
+

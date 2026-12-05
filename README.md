@@ -71,6 +71,26 @@ dream stopped 34-51 ms after it, panel already lit and drawn 354-289 ms *before*
 no longer powered down and back up inside the unlock. A pulse that ends without a wake-up (pick-up,
 bedside) pays 400 ms of lit panel and then turns off as before — not measured.
 
+### Logical camera for the power-button torch (`patches/frameworks/base/0004`)
+
+Long-press power with the display off drives the flash through `getRearFlashCameraId()`,
+which returns the first back-facing camera reporting `FLASH_INFO_AVAILABLE`. On onyx that is
+the physical ultra-wide (camera 2: 1.6 mm lens, 4.57 mm sensor) — it reports a flash but has
+no LED of its own, the shared flash unit being on the main module. `setTorchMode` on the
+ultra-wide is accepted (the camera service reports `AVAILABLE_ON` and logs `Torch for camera
+id 2 turned on`), but the HAL flash ioctl fails (`CSLHwCancelRequest` on the `TorchPipeline`,
+`CSLHwFlash` ioctl `EINVAL` on the flash subdev) and no LED fires. Measured on onyx
+2026-12-05: the button torch gave only the haptic, while the QS tile — `FlashlightControllerImpl`,
+which prefers the logical camera — drives camera 3 and lights the flash.
+
+This mirrors that selection: prefer a back-facing flash camera that has physical camera ids
+(the logical camera the HAL routes the torch through when several cameras share one flash
+unit), falling back to the first back-facing flash camera. On onyx this selects camera 3, the
+main logical camera, which lights the flash. `TorchModeCallback` filters on `mRearFlashCameraId`,
+so it now tracks the same camera the QS tile drives and the button and the tile stay in sync.
+(The default camera third-party apps open with — also the ultra-wide, from the 3.0.303.0 HAL
+enumeration — is a separate matter and is not changed here.)
+
 ### Patches
 
 `patches/<project path>/*.patch` are applied by `vendorsetup.sh` whenever
@@ -92,5 +112,6 @@ Apache-2.0 (`LICENSE`).
   derives from Paranoid Android / FlamingoOS code (Apache-2.0, headers preserved in
   the patch content), inherited through crDroid.
 - `patches/frameworks/base/0002-NavigationBarModeGesturalOverlay-...patch`,
-  `patches/frameworks/base/0003-SystemUI-keep-the-panel-lit-...patch`, the
+  `patches/frameworks/base/0003-SystemUI-keep-the-panel-lit-...patch`,
+  `patches/frameworks/base/0004-PhoneWindowManager-prefer-the-logical-camera-...patch`, the
   vendorsetup hook and the mk wiring: original work under Apache-2.0.
